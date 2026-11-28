@@ -46,6 +46,7 @@ from PyQt5.QtGui import (
     QTransform,
     QPainter,
     QImage,
+    QImageReader,
     QBrush,
     QIcon,
     QColor,
@@ -75,6 +76,9 @@ from typing import List, Tuple, Optional, Sequence, Union # Add Union
 # from PyQt5 import QtWidgets, QtCore, QtGui, uic
 import os
 import os.path
+import tempfile
+import uuid
+import shutil
 import time
 import datetime
 import xml
@@ -2220,6 +2224,12 @@ class MyExtension(Extension):
         Krita.instance().notifier().windowCreated.connect(self.onWindowCreated)
         Krita.instance().notifier().viewCreated.connect(self.onViewOpenedEvent)
         Krita.instance().notifier().imageCreated.connect(self.onDocCreated)
+        self._scene_export_actions = []
+        self._scene_export_busy = False
+        self._scene_export_pending = set()
+        notifier = Krita.instance().notifier()
+        if hasattr(notifier, 'imageSaved'):
+            notifier.imageSaved.connect(self._scene_image_saved)
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.updateAutoFocus)
@@ -2235,6 +2245,45 @@ class MyExtension(Extension):
             "colorhistory", DockWidgetFactoryBase.DockRight, ColorHistoryDocker))
 
         log(f"init ok. home = {home}")
+
+    def _toggle_scene_export(self, enabled):
+        Krita.instance().writeSetting("colorPlus", "sceneAutoExport", "1" if enabled else "0")
+        for action in list(self._scene_export_actions):
+            try:
+                action.setChecked(enabled)
+            except RuntimeError:
+                self._scene_export_actions.remove(action)
+
+    def _scene_image_saved(self, filename):
+        if self._scene_export_busy or not scene_auto_export_enabled() or not filename:
+            return
+        if not str(filename).lower().endswith(".kra"):
+            return
+        path = os.path.normcase(os.path.realpath(str(filename)))
+        if path in self._scene_export_pending:
+            return
+        self._scene_export_pending.add(path)
+        # Leave the native save callback before invoking Node.save.
+        QTimer.singleShot(0, lambda: self._export_saved_scene(path))
+
+    def _export_saved_scene(self, path):
+        self._scene_export_pending.discard(path)
+        if self._scene_export_busy or not scene_auto_export_enabled():
+            return
+        self._scene_export_busy = True
+        try:
+            docs = [doc for doc in Krita.instance().documents()
+                    if doc.fileName() and os.path.normcase(os.path.realpath(doc.fileName())) == path]
+            if len(docs) != 1:
+                return
+            doc = docs[0]
+            if doc.modified():
+                return
+            export_layer_coordinates(document=doc, automatic=True)
+        except Exception as exc:
+            notify_scene_export("KRA saved; scene export failed: " + str(exc), error=True)
+        finally:
+            self._scene_export_busy = False
 
     def updateAutoFocus(self):
 
@@ -3981,7 +4030,14 @@ class MyExtension(Extension):
         actionExportCoords = window.createAction(
             "exportLayers", "Export layers and coordinates")
         #actionSave.setShortcut("Ctrl+Shift+F")
-        actionExportCoords.triggered.connect(export_layer_coordinates)
+        actionExportCoords.triggered.connect(lambda checked=False: export_layer_coordinates())
+        actionAutoExport = window.createAction(
+            "sceneAutoExport", "Export scene layers on Save")
+        actionAutoExport.setCheckable(True)
+        actionAutoExport.setChecked(scene_auto_export_enabled())
+        actionAutoExport.setEnabled(hasattr(Krita.instance().notifier(), "imageSaved"))
+        actionAutoExport.triggered.connect(self._toggle_scene_export)
+        self._scene_export_actions.append(actionAutoExport)
 
         # actionToggle100 = window.createAction(
         #     "toggle100PercOpacity", "Toggle 100% layer opacity")
@@ -4287,106 +4343,162 @@ def minimizeOnTopAndViewFullScreen():  #bm_fullscreeen bm_preview
     # Krita.instance().writeSetting("colorPlus", "g.g_mix_auto_clears_cur_layer", g.g_mix_auto_clears_cur_layer)
 
 
-def export_layer_coordinates():
-    document = Krita.instance().activeDocument()
-    if not document:
-        return
-    
-    # Set batch mode at Application level to prevent dialogs
-    Application.setBatchmode(True)
+def scene_auto_export_enabled():
+    return Krita.instance().readSetting("colorPlus", "sceneAutoExport", "0") == "1"
 
-    # Get all layers
-    root_node = document.rootNode()
-    layers_data = []
+
+def notify_scene_export(message, error=False):
+    log(message)
+    try:
+        quickMessage(message, 6000 if error else 1500)
+    except Exception:
+        pass
+
+
+def export_layer_coordinates(document=None, automatic=False):
+    """Render named nodes via Krita. Publish the completion manifest last."""
+    if document is None:
+        document = Krita.instance().activeDocument()
+    if document is None:
+        return
+    filename = document.fileName()
+    if not filename:
+        notify_scene_export("Save the document before exporting layers.", error=True)
+        return
+    try:
+        _export_scene_nodes(document, automatic)
+    except Exception as exc:
+        if automatic:
+            raise
+        notify_scene_export("Scene export failed: " + str(exc), error=True)
+
+
+def _export_scene_nodes(document, automatic):
+    nodes = []
+    used_names = set()
+    background = None
+    scene_contract = automatic or scene_auto_export_enabled()
 
     def process_layers(node):
+        nonlocal background
         for child in node.childNodes():
             name = child.name()
-            suffixes = ('-png', '-jpg', '.png', '.jpg')
-            if name.endswith(suffixes):
-                suffix = name[-4:].lower()
-                if suffix in ('.png', '-png'):
-                    file_ext = '.png'
-                elif suffix in ('.jpg', '-jpg'):
-                    file_ext = '.jpg'
-                else:
-                    continue
-                clean_name = name[:-4]
+            suffix = name[-4:].lower()
+            if suffix in ('.png', '-png', '.jpg', '-jpg'):
+                file_ext = '.png' if suffix in ('.png', '-png') else '.jpg'
+                file_name = name[:-4] + file_ext
+                # Prevent paths escaping the export directory and case-folded collisions.
+                if (not name[:-4] or name[:-4].startswith('.') or
+                        any(c in file_name for c in '/\\:*?"<>|') or
+                        any(ord(c) < 32 for c in file_name)):
+                    raise ValueError("Invalid asset filename: " + file_name)
+                key = file_name.lower()
+                if key in used_names or (scene_contract and key == "source_bg.png"):
+                    raise ValueError("Duplicate or reserved asset filename: " + file_name)
+                used_names.add(key)
                 bounds = child.bounds()
-                layers_data.append({
-                    "fullName": name,
-                    "fileName": f"{clean_name}{file_ext}",
-                    "x": bounds.x(),
-                    "y": bounds.y(),
-                    "wt": bounds.width(),
-                    "ht": bounds.height()
-                })
-
-            # non guardare i figli, se hai trovato un layer con suffisso
+                if bounds.width() <= 0 or bounds.height() <= 0:
+                    raise ValueError("Empty named layer: " + name)
+                is_background = scene_contract and key in ("bg.png", "bg.jpg")
+                if is_background:
+                    if background is not None:
+                        raise ValueError("Keep exactly one named background.")
+                    if (bounds.x(), bounds.y(), bounds.width(), bounds.height()) != (
+                            0, 0, document.width(), document.height()):
+                        raise ValueError("Background must cover the entire canvas at (0,0).")
+                    file_name = "source_bg.png"
+                    background = file_name
+                data = {"fullName": name, "fileName": file_name, "x": bounds.x(),
+                        "y": bounds.y(), "wt": bounds.width(), "ht": bounds.height()}
+                nodes.append((child, data, is_background))
             elif child.childNodes():
                 process_layers(child)
 
-    process_layers(root_node)
-
+    process_layers(document.rootNode())
+    # Global opt-in must not create output folders for ordinary artwork.
+    if automatic and not nodes:
+        return
     output_data = {
-        "layers": layers_data,
+        "layers": [data for _, data, is_bg in nodes if not is_bg],
         "origWt": document.width(),
         "origHt": document.height(),
-        "origFilePath": document.fileName()
+        "origFilePath": document.fileName(),
+        "revision": uuid.uuid4().hex,
     }
+    if background is not None:
+        output_data["backgroundFileName"] = background
 
-   
-    documents_path = _get_preferred_documents_dir()
-
-    # Nuovo: usa il nome del documento come nome della cartella
     doc_name = os.path.splitext(os.path.basename(document.fileName()))[0]
-    output_dir = os.path.join(documents_path, doc_name)
-    
-    # Crea la cartella se non esiste
+    output_dir = os.path.join(_get_preferred_documents_dir(), doc_name)
     os.makedirs(output_dir, exist_ok=True)
+    manifest = os.path.join(output_dir, 'layer_coordinates.json')
+    # Never take over another same-named document's export automatically.
+    if scene_contract and os.path.isfile(manifest):
+        with open(manifest, encoding="utf-8-sig") as f:
+            previous = json.load(f)
+        owner = previous.get("origFilePath")
+        if not owner or os.path.normcase(os.path.realpath(owner)) != os.path.normcase(os.path.realpath(document.fileName())):
+            raise ValueError("Existing export belongs to another document: " + output_dir)
 
-    output_file = os.path.join(output_dir, 'layer_coordinates.json')
-
-    for layer_data in layers_data:
-        layer_name = layer_data['fullName']
-        file_name = layer_data['fileName']
-        file_ext = os.path.splitext(file_name)[1].lower()
-        is_jpg = (file_ext == '.jpg')
-        
-        def find_layer(node, name):
-            if node.name() == name:
-                return node
-            for child in node.childNodes():
-                found = find_layer(child, name)
-                if found:
-                    return found
-            return None
-
-        layer = find_layer(root_node, layer_name)
-        if layer:
-            export_path = os.path.join(output_dir, file_name)
-            info = InfoObject()
-            info.setProperty("width", layer.bounds().width())
-            info.setProperty("height", layer.bounds().height())
-            
-            if is_jpg:
-                info.setProperty("quality", 95)
+    app = Krita.instance()
+    old_batch = app.batchmode()
+    app.setBatchmode(True)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".scene-export-", dir=output_dir) as staging:
+            for layer, data, _ in nodes:
+                file_name = data["fileName"]
+                export_path = os.path.join(staging, file_name)
+                info = InfoObject()
+                info.setProperty("width", data["wt"])
+                info.setProperty("height", data["ht"])
+                if file_name.lower().endswith(".jpg"):
+                    info.setProperty("quality", 95)
+                else:
+                    info.setProperty("compression", 9)
+                    info.setProperty("alpha", True)
                 info.setProperty("forceSRGB", True)
                 info.setProperty("saveSRGBProfile", True)
-            else:
-                info.setProperty("compression", 9)
-                info.setProperty("alpha", True)
-                info.setProperty("saveSRGBProfile", True)
-                info.setProperty("forceSRGB", True)
-            
-            info.setProperty("batchmode", True)
-            layer.save(export_path, layer.bounds().x(), layer.bounds().y(), info)
-            log(f"Exported {layer_name} to {file_name}")
+                info.setProperty("batchmode", True)
+                if not layer.save(export_path, document.xRes(), document.yRes(), info):
+                    raise IOError("Krita failed to export " + data["fullName"])
+                if not os.path.isfile(export_path) or os.path.getsize(export_path) == 0:
+                    raise IOError("Missing exported image " + file_name)
+                size = QImageReader(export_path).size()
+                if scene_contract and (size.width(), size.height()) != (data["wt"], data["ht"]):
+                    raise IOError("Exported image dimensions do not match layer bounds: " + file_name)
 
-    with open(output_file, 'w') as f:
-        json.dump(output_data, f, indent=4)
-    
-    quickMessage("Export completed successfully")
+            staged_manifest = os.path.join(staging, "layer_coordinates.json")
+            with open(staged_manifest, "w", encoding="utf-8") as f:
+                json.dump(output_data, f, indent=4)
+            names = [data["fileName"] for _, data, _ in nodes]
+            backup_dir = os.path.join(staging, "_previous")
+            os.mkdir(backup_dir)
+            existed = set()
+            for name in names + ["layer_coordinates.json"]:
+                target = os.path.join(output_dir, name)
+                if os.path.lexists(target):
+                    if os.path.islink(target) or not os.path.isfile(target):
+                        raise IOError("Unsafe export target: " + target)
+                    if name != "layer_coordinates.json":
+                        shutil.copy2(target, os.path.join(backup_dir, name))
+                        existed.add(name)
+            published = []
+            try:
+                for name in names:
+                    os.replace(os.path.join(staging, name), os.path.join(output_dir, name))
+                    published.append(name)
+                os.replace(staged_manifest, manifest)
+            except Exception:
+                for name in reversed(published):
+                    target = os.path.join(output_dir, name)
+                    if name in existed:
+                        os.replace(os.path.join(backup_dir, name), target)
+                    else:
+                        os.remove(target)
+                raise
+    finally:
+        app.setBatchmode(old_batch)
+    notify_scene_export("Export completed successfully")
 
 
 def getFgColorAsRgb() -> Optional[rgb]: # Replace 'any' with the actual return type of rgbOfColorArray01 if known

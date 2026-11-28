@@ -323,3 +323,7 @@ Then reassign the shortcuts here: https://i.imgur.com/7J5ZFXe.png
 
 (In the screenshot above you can also see which keys I recommend
 assigning to the various functions)
+
+### Optional SceneEditor export on Save
+
+Use **Export scene layers on Save** in Krita's Scripts menu (ColorPlus). This is a persistent global option, OFF by default. When enabled, a successful `.kra` save exports the named nodes (`.png`, `.jpg`, `-png`, `-jpg`) to the usual Documents/<document stem> directory. Documents with no matching nodes are ignored. A named full-canvas `bg.png`/`bg.jpg` is exported as `source_bg.png` and identified by `backgroundFileName` instead of being an object. Existing scene exports with no named background still work. The manifest is updated last, with a new revision. Errors are reported separately from the KRA save. The manual **Export layers and coordinates** command remains available; with the preference OFF it retains legacy background filenames. No conversion of KRA documents is performed.
